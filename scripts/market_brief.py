@@ -1,30 +1,10 @@
 #!/usr/bin/env python3
-"""Daily "MARKET BRIEF" — a one-page dark-themed market report, emailed daily.
+"""Render a Thai sales brief from a dated, reviewed non-Yahoo snapshot.
 
-Pipeline:
-  1. Fetch index / FX / commodity / single-stock levels and daily % change
-     (Yahoo Finance, via market_news_daily).
-  2. Ask Claude to search the web for the day's real market-moving news.
-  3. Ask Claude to write the Thai-language brief from that grounded context:
-     a headline, per-region "why it moved" bullets, sectors, stocks, events.
-  4. Render the layout with headless Chromium to BOTH a PNG (share into chat)
-     and a PDF (vector text — stays sharp when zoomed on a phone or tablet).
-  5. Email both as attachments.
-
-Environment variables
----------------------
-ANTHROPIC_API_KEY  : for the analysis step (falls back to data-only if unset)
-GMAIL_USER         : Gmail address that sends the mail
-GMAIL_APP_PASSWORD : Google app password for that account
-MAIL_TO            : recipient (defaults to GMAIL_USER)
-CHROMIUM_PATH      : optional explicit path to the Chromium binary (for sandboxes
-                     where Playwright can't auto-discover it; unset on CI)
-
-Usage
------
-    python scripts/market_brief.py            # build + email
-    python scripts/market_brief.py --dry-run  # build files only, don't email
+Use --verified-snapshot FILE --dry-run for both render outputs without mail.
+The production workflow needs a verified snapshot producer before rollout.
 """
+
 
 from __future__ import annotations
 
@@ -43,7 +23,10 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.header import Header
 
-from market_news_daily import fetch_quote, fetch_headlines, ICT
+from datetime import timezone, timedelta
+
+ICT = timezone(timedelta(hours=7))
+from market_brief_integrity import read_snapshot, target_cash_date
 
 PAGE_WIDTH = 1080  # CSS px — portrait, sized for reading on a phone/tablet
 # Claude Opus 5.5 — cheaper per token than Opus 4.8 ($4/$20 vs $5/$25 per 1M)
@@ -115,187 +98,6 @@ STOCKS = [
     Idx("stk", "META", "Meta", "META"),
 ]
 
-ANALYSIS_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "headline": {"type": "string"},
-        "subhead": {"type": "string"},
-        "us_notes": {"type": "array", "items": {"type": "string"}},
-        "europe_notes": {"type": "array", "items": {"type": "string"}},
-        "asia_notes": {"type": "array", "items": {"type": "string"}},
-        "emerging_notes": {"type": "array", "items": {"type": "string"}},
-        "sectors": {"type": "array", "items": {
-            "type": "object",
-            "properties": {
-                "name": {"type": "string"},
-                "badge": {"type": "string"},
-                "tone": {"type": "string", "enum": ["hi", "re", "ne"]},
-                "text": {"type": "string"},
-            },
-            "required": ["name", "badge", "tone", "text"],
-            "additionalProperties": False,
-        }},
-        "events": {"type": "array", "items": {
-            "type": "object",
-            "properties": {
-                "when": {"type": "string"},
-                "star": {"type": "boolean"},
-                "text": {"type": "string"},
-            },
-            "required": ["when", "star", "text"],
-            "additionalProperties": False,
-        }},
-        "stocks": {"type": "array", "items": {
-            "type": "object",
-            "properties": {
-                "ticker": {"type": "string"},
-                "note": {"type": "string"},
-            },
-            "required": ["ticker", "note"],
-            "additionalProperties": False,
-        }},
-        "headlines_th": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": ["headline", "subhead", "us_notes", "europe_notes", "asia_notes",
-                 "emerging_notes", "sectors", "stocks", "events", "headlines_th"],
-    "additionalProperties": False,
-}
-
-ANALYSIS_SYSTEM = (
-    "คุณเป็นนักวิเคราะห์ตลาดทุนที่เขียนสรุปตลาดหุ้นโลกประจำวันเป็นภาษาไทย "
-    "กระชับ เป็นทางการ เหมาะกับนักลงทุนมืออาชีพ "
-    "ต้องอ้างอิงจาก 'ข่าวจริงที่ค้นมา' และ 'ตัวเลขจริง' ที่ให้ไว้เท่านั้น "
-    "ห้ามกุข่าว/ตัวเลข/เหตุการณ์/ชื่อหุ้น ที่ไม่ปรากฏในข้อมูลที่ให้มาเด็ดขาด "
-    "ถ้าไม่มีข่าวยืนยันสาเหตุ ให้เขียนเชิงคุณภาพตามทิศทางราคาจริง (เช่น 'ปรับขึ้นตามแรงซื้อกลุ่มเทค') "
-    "ข้อความทุกส่วนสั้น กระชับ (สูงสุด ~2 บรรทัด)"
-)
-
-
-def _web_search_news(client, date_str: str) -> str:
-    """Use Claude's web_search tool to gather real, current market-moving news."""
-    tools = [{"type": "web_search_20260209", "name": "web_search", "max_uses": 6}]
-    query = (
-        f"วันนี้คือ {date_str} ช่วยค้นข่าวตลาดหุ้นล่าสุดของวันนี้/เมื่อคืนที่ขับเคลื่อนตลาดหุ้น "
-        "สหรัฐฯ · ยุโรป · เอเชีย รวมถึงหุ้นเทคใหญ่ (Nvidia, TSMC, Apple, Microsoft, Tesla, Meta), "
-        "ทองคำ, น้ำมัน, Bitcoin และตัวเลข/เหตุการณ์เศรษฐกิจสำคัญ. "
-        "สรุปเป็นข้อเท็จจริงสั้นๆ เป็นข้อๆ พร้อมตัวเลข/เหตุการณ์จริงเท่าที่ค้นพบ ห้ามเดา "
-        "ระบุด้วยว่าอะไรทำให้แต่ละตลาด/หุ้นขึ้นหรือลง."
-    )
-    messages = [{"role": "user", "content": query}]
-    try:
-        resp = None
-        for _ in range(4):  # follow the server-side search loop across pause_turn
-            resp = client.messages.create(
-                model=MODEL,
-                # Thinking is always on and cannot be disabled on this model, and
-                # thinking tokens count against max_tokens — so the ceiling has to
-                # leave room for both the reasoning and the summary, or the text
-                # gets silently truncated mid-sentence.
-                max_tokens=8000,
-                # This model defaults to "medium" effort (the previous one defaulted
-                # to "high"), so state it rather than inherit a silent change.
-                output_config={"effort": "medium"},
-                tools=tools,
-                messages=messages,
-            )
-            if resp.stop_reason == "pause_turn":
-                messages = [messages[0], {"role": "assistant", "content": resp.content}]
-                continue
-            break
-        return "".join(b.text for b in resp.content if b.type == "text").strip()
-    except Exception as exc:  # noqa: BLE001
-        print(f"WARNING: web search failed: {exc}", file=sys.stderr)
-        return ""
-
-
-def fetch_analysis(quotes: dict, headlines: list[str]) -> dict | None:
-    """Ask Claude to write the editorial sections. None if unavailable."""
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        print("WARNING: ANTHROPIC_API_KEY not set — building without analysis",
-              file=sys.stderr)
-        return None
-    try:
-        import anthropic
-    except ImportError:
-        print("WARNING: anthropic package not installed — skipping analysis",
-              file=sys.stderr)
-        return None
-
-    data_lines = []
-    for _, _, items in REGIONS:
-        for idx in items:
-            q = quotes.get(idx.symbol)
-            if q is None:
-                data_lines.append(f"{idx.name} ({idx.cc}): ไม่มีข้อมูล")
-            else:
-                data_lines.append(
-                    f"{idx.name} ({idx.cc}): {fmt_num(q.close)} ({q.change_pct:+.2f}%)")
-    for idx in EXTRAS:
-        q = quotes.get(idx.symbol)
-        if q is not None:
-            data_lines.append(f"{idx.name}: {fmt_num(q.close)} ({q.change_pct:+.2f}%)")
-    stock_lines = []
-    for idx in STOCKS:
-        q = quotes.get(idx.symbol)
-        if q is not None:
-            stock_lines.append(f"{idx.cc} ({idx.name}): {q.change_pct:+.2f}%")
-    try:
-        client = anthropic.Anthropic()
-    except Exception as exc:  # noqa: BLE001
-        print(f"WARNING: cannot init Anthropic client: {exc}", file=sys.stderr)
-        return None
-
-    # Step 1: fetch real, current news from the web.
-    date_str = datetime.now(ICT).strftime("%-d %B %Y")
-    news_context = _web_search_news(client, date_str)
-    if news_context:
-        news_section = "\n\nข่าวจริงที่ค้นจากเว็บวันนี้ (ใช้เป็นหลักในการเขียน):\n" + news_context
-    else:
-        news_section = "\n\nพาดหัวข่าวล่าสุด (อังกฤษ):\n" + "\n".join(f"- {h}" for h in headlines)
-
-    prompt = (
-        f"วันนี้: {date_str}\n"
-        "ข้อมูลดัชนีวันนี้:\n" + "\n".join(data_lines) +
-        "\n\nหุ้นรายตัว (% วันนี้):\n" + "\n".join(stock_lines) +
-        news_section +
-        "\n\nช่วยเขียนสรุปตามโครงสร้าง JSON โดยอ้างอิงจากข่าวจริง/ตัวเลขจริงข้างต้นเท่านั้น:\n"
-        "- headline: พาดหัวข่าวสรุปเรื่องเด่นที่สุดของวัน สั้นกระชับแบบหัวข่าวหนังสือพิมพ์ "
-        "ไม่เกิน ~60 ตัวอักษร อ้างชื่อดัชนี/หุ้น และตัวเลข % ได้เฉพาะที่ปรากฏในข้อมูลข้างต้น\n"
-        "- subhead: ขยายความพาดหัว 1-2 ประโยค บอกสาเหตุหลักและสิ่งที่สวนทาง\n"
-        "- us_notes / europe_notes / asia_notes / emerging_notes: บูลเล็ตอธิบาย "
-        "'สาเหตุ/ข่าว' ที่ทำให้ดัชนีในภูมิภาคนั้นขึ้นหรือลง (2-4 บูลเล็ตต่อภูมิภาค — "
-        "สหรัฐฯ ให้ละเอียดสุด เช่น หุ้น/กลุ่มที่นำตลาด, เหตุการณ์สำคัญ, ปัจจัยกดดัน) "
-        "อิงจากตัวเลขจริง + พาดหัวข่าว ห้ามกุเหตุการณ์เฉพาะที่ไม่มีในข่าว\n"
-        "- sectors: 4-6 เซกเตอร์จับตา ให้ครอบคลุมหลายอุตสาหกรรม (เช่น เทค/ชิป, พลังงาน, การเงิน/ธนาคาร, "
-        "ยานยนต์/EV, สินค้าโภคภัณฑ์, สุขภาพ) แต่ละอันมี name, badge (ป้ายสั้นๆ เช่น 'ผันผวนสูง'), "
-        "tone ('hi'=ลบ/เสี่ยง, 're'=บวก/ฟื้น, 'ne'=กลาง), text (บทวิเคราะห์สั้น)\n"
-        "- stocks: ข่าว/ความเคลื่อนไหวหุ้นรายตัวสั้นๆ (1 บรรทัด) ให้ครบทุกตัวในลิสต์ "
-        "โดย ticker ต้องตรงกับที่ให้มา (NVDA, TSM, AAPL, MSFT, TSLA, META) "
-        "อิงจาก % จริง + บริบทกลุ่ม/ข่าว ห้ามกุเหตุการณ์เฉพาะเจาะจงที่ไม่มีในข่าว\n"
-        f"- events: 3-4 เหตุการณ์จับตา โดยต้องเป็นวัน {date_str} หรือหลังจากนั้นเท่านั้น "
-        "ห้ามใส่เหตุการณ์ที่ผ่านไปแล้ว · แต่ละอันมี when (วัน+เดือนไทยแบบย่อของวันที่นั้นจริงๆ), "
-        "star (true เฉพาะอันสำคัญสุด), text · ถ้าไม่พบเหตุการณ์ที่ยืนยันได้จากข่าว "
-        "ให้ส่ง events เป็นลิสต์ว่าง ห้ามเดาปฏิทินเศรษฐกิจเอง\n"
-        "- headlines_th: แปล/สรุปข่าวเด่นจริง 3 อันเป็นไทยสั้นๆ"
-    )
-    # Step 2: structure the analysis as JSON (no tools, so the schema is honored).
-    try:
-        resp = client.messages.create(
-            model=MODEL,
-            # Room for the always-on thinking plus the JSON body (see above).
-            max_tokens=8000,
-            system=ANALYSIS_SYSTEM,
-            output_config={"effort": "low",
-                           "format": {"type": "json_schema", "schema": ANALYSIS_SCHEMA}},
-            messages=[{"role": "user", "content": prompt}],
-        )
-        text = next(b.text for b in resp.content if b.type == "text")
-        return json.loads(text)
-    except Exception as exc:  # noqa: BLE001 — degrade gracefully on any API error
-        print(f"WARNING: analysis step failed: {exc}", file=sys.stderr)
-        return None
-
-
 def _e(text: str) -> str:
     return html.escape(text or "")
 
@@ -341,22 +143,45 @@ def _chip(idx: Idx, quotes: dict) -> str:
           "rgba(246,70,93,.34)" if p < 0 else "rgba(139,149,172,.25)")
     return (f'<div class="chip" style="background:{tint};border-color:{bd}">'
             f'<div class="cn">{_e(idx.name)}<span class="cc">{idx.cc}</span></div>'
-            f'<div class="cr"><span class="cv">{fmt_num(q.close)}</span>'
+            f'<div class="cr"><span class="cv">{q.close:,.2f}</span>'
             f'<span class="cp {cls}">{arrow} {p:+.2f}%</span></div></div>')
 
 
-def build_html(quotes: dict, analysis: dict | None) -> str:
-    now = datetime.now(ICT)
+def build_html(quotes: dict, analysis: dict | None, *, cutoff=None) -> str:
+    now = cutoff or datetime.now(ICT)
     date_str = (f"{THAI_DAYS[now.weekday()]} {now.day} "
                 f"{THAI_MONTHS[now.month]} {now.year}")
     a = analysis or {}
+    if not a:
+        highlights = [(i, quotes[i.symbol]) for _, _, items in REGIONS
+                      for i in items if i.symbol in quotes]
+        if highlights:
+            leader, lq = max(highlights, key=lambda item: item[1].change_pct)
+            laggard, dq = min(highlights, key=lambda item: item[1].change_pct)
+            a = {
+                "headline": f"{leader.name} {lq.change_pct:+.2f}% · {laggard.name} {dq.change_pct:+.2f}%",
+                "subhead": "เทียบเฉพาะดัชนีที่ยืนยันวันปิดได้ ไม่ใช่ข้อมูลเงินไหล",
+            }
+            for (_, _, items), key in zip(REGIONS, ("us_notes", "europe_notes", "asia_notes", "emerging_notes")):
+                active = [(i.name, quotes[i.symbol].change_pct) for i in items if i.symbol in quotes]
+                if active:
+                    a[key] = [" · ".join(f"{name} {pct:+.2f}%" for name, pct in active)]
 
     # --- lead: headline + tally of markets closing up ---
     live = [q for idx in (i for _, _, its in REGIONS for i in its)
             if (q := quotes.get(idx.symbol)) is not None]
     ups, tot = sum(1 for q in live if q.change_pct > 0), len(live)
-    headline = _e(a.get("headline") or "สรุปตลาดหุ้นโลกประจำวัน")
-    subhead = _e(a.get("subhead") or "")
+    expected = target_cash_date(now)
+    headline = _e(a.get("headline") or "ราคาปิดตลาดหุ้นโลกที่ตรวจสอบแล้ว")
+    subhead = _e((a.get("subhead") or "") + " | ราคาปิดท้องถิ่น " + expected.isoformat()
+                 + f" · ยืนยัน {tot}/" + str(sum(len(items) for _, _, items in REGIONS)))
+    links = []
+    for _, _, items in REGIONS:
+        for i in items:
+            q = quotes.get(i.symbol)
+            if q is not None:
+                links.append(f'<a href="{_e(q.source)}">{_e(i.name)}</a>')
+    sources = " · ".join(links)
     sub_html = f'<div class="sub">{subhead}</div>' if subhead else ""
     tally = (f'<div class="tally"><b>{ups}/{tot}</b>'
              f'<span>ตลาดหลักปิดบวก</span></div>') if tot else ""
@@ -410,7 +235,7 @@ def build_html(quotes: dict, analysis: dict | None) -> str:
 
     extras = "".join(_row_html(i, quotes) for i in EXTRAS)
     ex_block = (f'<div class="card"><div class="sectitle">'
-                f'ค่าเงิน · โภคภัณฑ์ · คริปโต</div>{extras}</div>')
+                f'ค่าเงิน · โภคภัณฑ์ · คริปโต</div>{extras}</div>') if any(i.symbol in quotes for i in EXTRAS) else ""
 
     evs = ""
     for ev in (a.get("events") or []):
@@ -426,7 +251,7 @@ def build_html(quotes: dict, analysis: dict | None) -> str:
 
     return _TEMPLATE.format(
         date=date_str, headline=headline, sub=sub_html, tally=tally,
-        strip=strip, story=story,
+        strip=strip, story=story, sources=sources,
         rail=stk_block + sec_block + ex_block + ev_block + hl_block)
 
 
@@ -451,7 +276,7 @@ def render(html_text: str, png_path: str, pdf_path: str) -> None:
         page.wait_for_timeout(400)
         page.screenshot(path=png_path, full_page=True)
         # One tall page, sized to the content, so the PDF never splits mid-section.
-        height = page.evaluate("document.body.scrollHeight")
+        height = page.evaluate("Math.ceil(document.body.getBoundingClientRect().height) + 2")
         page.pdf(path=pdf_path, width=f"{PAGE_WIDTH}px", height=f"{height}px",
                  print_background=True,
                  margin={"top": "0", "bottom": "0", "left": "0", "right": "0"})
@@ -495,36 +320,40 @@ def send_email(png_path: str, pdf_path: str) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Daily MARKET BRIEF image")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="build the files but do not email them")
+    parser = argparse.ArgumentParser(description="Validated MARKET BRIEF image")
+    parser.add_argument("--dry-run", action="store_true", help="render both files, no email")
+    parser.add_argument("--verified-snapshot", default=os.getenv("MARKET_BRIEF_VERIFIED_SNAPSHOT"))
+    parser.add_argument("--cutoff", help="timezone-aware ISO timestamp; dry-run only")
+    parser.add_argument("--output-dir", help="optional directory for dry-run output")
     args = parser.parse_args()
-
-    symbols = [idx.symbol for _, _, items in REGIONS for idx in items]
-    symbols += [idx.symbol for idx in EXTRAS]
-    symbols += [idx.symbol for idx in STOCKS]
-    quotes = {s: fetch_quote(s) for s in symbols}
-    missing = [s for s, q in quotes.items() if q is None]
-    if missing:
-        print(f"WARNING: no data for {len(missing)} symbol(s): {', '.join(missing)}",
-              file=sys.stderr)
-
-    headlines = fetch_headlines(limit=8)
-    analysis = fetch_analysis(quotes, headlines)
-
-    html_text = build_html(quotes, analysis)
-    render(html_text, OUT_PNG, OUT_PDF)
-    print(f"Rendered {OUT_PNG} and {OUT_PDF}")
-
-    if args.dry_run:
-        return 0
-
-    send_email(OUT_PNG, OUT_PDF)
+    if (args.cutoff or args.output_dir) and not args.dry_run:
+        parser.error("cutoff and output directory overrides are dry-run only")
+    if not args.verified_snapshot:
+        parser.error("a dated, reviewed verified snapshot is required")
+    cutoff = datetime.fromisoformat(args.cutoff) if args.cutoff else datetime.now(ICT)
+    symbols = [i.symbol for _, _, items in REGIONS for i in items]
+    quotes = read_snapshot(args.verified_snapshot, symbols, cutoff)
+    regions_present = all(any(i.symbol in quotes for i in items) for _, _, items in REGIONS)
+    # Do not send a depleted report as if it were the usual complete product.
+    if not args.dry_run and (len(quotes) < 12 or not regions_present):
+        parser.error("insufficient verified coverage for mail delivery")
+    png, pdf = OUT_PNG, OUT_PDF
+    if args.output_dir:
+        os.makedirs(args.output_dir, exist_ok=True)
+        png = os.path.join(args.output_dir, "market-brief-verified.png")
+        pdf = os.path.join(args.output_dir, "Market_Brief_2026-12-09_Corrected.pdf")
+    # No generated interpretation can override the data in either render.
+    html_text = build_html(quotes, None, cutoff=cutoff)
+    render(html_text, png, pdf)
+    print(f"Verified {len(quotes)}/{len(symbols)}; rendered PDF and PNG")
+    if not args.dry_run:
+        send_email(png, pdf)
     return 0
 
 
 _TEMPLATE = """<!DOCTYPE html>
 <html lang="th"><head><meta charset="UTF-8"><style>
+  a {{ color:#a3c9ff; }}
   * {{ margin:0; padding:0; box-sizing:border-box; }}
   body {{ width:1080px; font-family:"Loma","Noto Sans Thai",sans-serif;
     background:#080c18; color:#eef1f8; }}
@@ -612,7 +441,7 @@ _TEMPLATE = """<!DOCTYPE html>
   .evt {{ font-size:16.5px; color:#aab3c8; line-height:1.42; }}
   .star {{ color:#fbbf24; }}
   .foot {{ margin-top:22px; padding-top:14px; border-top:1px solid #212b47;
-    display:flex; justify-content:space-between; font-size:13px; color:#5c667e; }}
+    display:grid; gap:8px; font-size:15px; color:#aab3c8; }}
 </style></head><body><div class="page">
   <div class="top">
     <div class="brand"><span>&#9670;</span> MARKET BRIEF</div>
@@ -629,14 +458,14 @@ _TEMPLATE = """<!DOCTYPE html>
   <div class="strip">{strip}</div>
 
   <div class="body">
-    <div class="sectitle lg">อะไรทำให้ตลาดขึ้น–ลง</div>
+    <div class="sectitle lg">สรุปตามภูมิภาค</div>
     <div class="story">{story}</div>
     <div class="rail">{rail}</div>
   </div>
 
   <div class="foot">
-    <span>Yahoo Finance &middot; CNBC &middot; MarketWatch &middot; Reuters</span>
-    <span>ราคาปิดล่าสุดของแต่ละตลาด (ต่างโซนเวลา) &middot; มิใช่คำแนะนำการลงทุน</span>
+    <span>แหล่งข้อมูลแยกตามดัชนี: {sources}</span>
+    <span>ราคาปิดท้องถิ่นเฉพาะวันที่ระบุ &middot; มิใช่คำแนะนำการลงทุน</span>
   </div>
 </div></body></html>"""
 
