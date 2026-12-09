@@ -341,7 +341,7 @@ def main() -> int:
     if args.output_dir:
         os.makedirs(args.output_dir, exist_ok=True)
         png = os.path.join(args.output_dir, "market-brief-verified.png")
-        pdf = os.path.join(args.output_dir, "Market_Brief_2026-12-09_Corrected.pdf")
+        pdf = os.path.join(args.output_dir, "market-brief-verified.pdf")
     # No generated interpretation can override the data in either render.
     html_text = build_html(quotes, None, cutoff=cutoff)
     render(html_text, png, pdf)
