@@ -43,7 +43,8 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.header import Header
 
-from market_news_daily import fetch_quote, fetch_headlines, ICT
+from market_news_daily import Quote, fetch_quote, fetch_headlines, ICT
+from reviewed_market_gate import reviewed_quotes, DataGap
 
 PAGE_WIDTH = 1080  # CSS px — portrait, sized for reading on a phone/tablet
 # Claude Opus 5.5 — cheaper per token than Opus 4.8 ($4/$20 vs $5/$25 per 1M)
@@ -501,25 +502,33 @@ def main() -> int:
     args = parser.parse_args()
 
     symbols = [idx.symbol for _, _, items in REGIONS for idx in items]
-    symbols += [idx.symbol for idx in EXTRAS]
-    symbols += [idx.symbol for idx in STOCKS]
-    quotes = {s: fetch_quote(s) for s in symbols}
-    missing = [s for s, q in quotes.items() if q is None]
-    if missing:
-        print(f"WARNING: no data for {len(missing)} symbol(s): {', '.join(missing)}",
-              file=sys.stderr)
-
-    headlines = fetch_headlines(limit=8)
-    analysis = fetch_analysis(quotes, headlines)
-
-    html_text = build_html(quotes, analysis)
+    # Staged no-send contract; do not publish until the authorized producers
+    # and all presentation paths (including holidays and other assets) are reviewed.
+    try:
+        reviewed, digest = reviewed_quotes(
+            os.environ.get("MARKET_BRIEF_REVIEWED_CALENDAR"),
+            os.environ.get("MARKET_BRIEF_REVIEWED_SNAPSHOT"),
+            symbols,
+            set(filter(None, os.environ.get("MARKET_BRIEF_APPROVED_SOURCES", "").split(","))),
+            os.environ.get("MARKET_BRIEF_AS_OF", ""),
+        )
+        # A stale issuance cannot be reused for today's run.
+        decision_date = datetime.fromisoformat(os.environ["MARKET_BRIEF_AS_OF"]).astimezone(ICT).date()
+        if decision_date != datetime.now(ICT).date():
+            raise DataGap("wrong Bangkok issuance day")
+    except (DataGap, ValueError, KeyError) as exc:
+        print(f"DATA GAP: {exc}; no render or email", file=sys.stderr)
+        return 2
+    quotes = {sym: Quote(close=close, change_pct=pct) for sym, (close, pct) in reviewed.items()}
+    # Unverified news, non-equity assets and paid-source redistribution remain out of scope.
+    html_text = build_html(quotes, None).replace(
+        "Yahoo Finance &middot; CNBC &middot; MarketWatch &middot; Reuters",
+        "REVIEWED EQUITIES — SHADOW ONLY · " + digest[:16],
+    )
     render(html_text, OUT_PNG, OUT_PDF)
     print(f"Rendered {OUT_PNG} and {OUT_PDF}")
 
-    if args.dry_run:
-        return 0
-
-    send_email(OUT_PNG, OUT_PDF)
+    print("SHADOW ONLY: email disabled pending live producer and owner review")
     return 0
 
 
