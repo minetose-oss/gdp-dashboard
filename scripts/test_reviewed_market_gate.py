@@ -24,15 +24,15 @@ requests.get = MagicMock()
 sys.modules["requests"] = requests
 sys.path.insert(0, str(BASE))
 import market_brief as staged
-from reviewed_market_gate import reviewed_quotes, DataGap
+from reviewed_market_gate import reviewed_quotes, market_claim, DataGap
 import market_news_daily as original_fetch
 
-ASOF = "2026-12-29T23:02:25+00:00"
+ASOF = "2026-12-30T23:02:25+00:00"
 SYMBOLS = [idx.symbol for _, _, items in staged.REGIONS for idx in items]
 # Entirely synthetic prices, returns, calendar and known-at timestamps; no
 # production report, provider extracts, or personal data are embedded.
 ROWS = [
-    dict(symbol=symbol, issued_session="2026-12-29" if i in (0,1,2,14) else "2026-12-28",
+    dict(symbol=symbol, issued_session="2026-12-30" if i in (0,1,2,14) else "2026-12-29",
          reviewed_close=1000.0 + i*10, reviewed_change_pct=1.25 if i<9 else -0.75)
     for i, symbol in enumerate(SYMBOLS)
 ]
@@ -48,15 +48,15 @@ class Gate(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.c = Path(self.tmp.name) / "calendar.json"
         self.q = Path(self.tmp.name) / "snapshot.json"
-        self.cal = dict(version=1, as_of=ASOF, published_at="2026-12-29T22:00:00+00:00", source="SYNTHETIC_REVIEWED_CALENDAR_FIXTURE",
-                        sessions=[dict(symbol=s, status="OPEN", session="2026-12-29", prior_session="2026-12-28",
-                                       prior_close_at="2026-12-28T21:00:00+00:00", close_at="2026-12-29T21:00:00+00:00") for s in SYMBOLS])
-        self.snap = dict(version=1, as_of=ASOF, published_at="2026-12-29T22:05:00+00:00", quotes=[])
+        self.cal = dict(version=2, as_of=ASOF, published_at="2026-12-30T22:00:00+00:00", source="SYNTHETIC_REVIEWED_CALENDAR_FIXTURE",
+                        sessions=[dict(symbol=s, status="OPEN", session="2026-12-30", prior_session="2026-12-29", target_session="2026-12-30", timezone="UTC",
+                                       prior_close_at="2026-12-29T21:00:00+00:00", close_at="2026-12-30T21:00:00+00:00") for s in SYMBOLS])
+        self.snap = dict(version=2, as_of=ASOF, published_at="2026-12-30T22:05:00+00:00", quotes=[])
         for r in ROWS:
             pct, close = r["reviewed_change_pct"], r["reviewed_close"]
-            self.snap["quotes"].append(dict(symbol=r["symbol"], session="2026-12-29", prior_session="2026-12-28",
+            self.snap["quotes"].append(dict(symbol=r["symbol"], session="2026-12-30", prior_session="2026-12-29",
                  close=close, prior_close=close/(1+pct/100), change_pct=pct,
-                 published_at="2026-12-29T21:30:00+00:00", read_at="2026-12-29T22:00:00+00:00",
+                 published_at="2026-12-30T21:30:00+00:00", read_at="2026-12-30T22:00:00+00:00",
                  source="FIXTURE_ONLY", source_record="synthetic-test-record"))
     def save(self):
         self.c.write_text(json.dumps(self.cal))
@@ -65,7 +65,7 @@ class Gate(unittest.TestCase):
     def gate(self):
         self.save()
         return reviewed_quotes(str(self.c), str(self.q), SYMBOLS, {"FIXTURE_ONLY"}, ASOF)
-    def entry(self, expect, *, manual=True):
+    def entry(self, expect, *, manual=True, breadth="9/16"):
         self.save()
         args=["market_brief.py"] + ([] if manual else ["--dry-run"])
         env={"MARKET_BRIEF_REVIEWED_CALENDAR":str(self.c), "MARKET_BRIEF_REVIEWED_SNAPSHOT":str(self.q),
@@ -79,9 +79,13 @@ class Gate(unittest.TestCase):
             if expect==0:
                 render.assert_called_once()
                 html=render.call_args.args[0]
-                self.assertIn("<b>9/16</b>",html)
+                if breadth == "0/0":
+                    self.assertNotIn("ตลาดที่ซื้อขายปิดบวก",html)
+                else:
+                    self.assertIn(f"<b>{breadth}</b>",html)
+                    self.assertIn("+1.25%",html)
                 self.assertIn("SHADOW ONLY",html)
-                self.assertIn("+1.25%",html)
+                return html
             else:
                 render.assert_not_called()
     def test_clean_shadow_manual_still_no_send(self): self.entry(0)
@@ -89,7 +93,7 @@ class Gate(unittest.TestCase):
     def test_mixed_session_pattern_rejected_pre_render(self):
         for row, evidence in zip(self.snap["quotes"],ROWS):
             row["session"]=evidence["issued_session"]
-        self.assertEqual(sum(r["session"]!="2026-12-29" for r in self.snap["quotes"]),12)
+        self.assertEqual(sum(r["session"]!="2026-12-30" for r in self.snap["quotes"]),12)
         self.entry(2)
     def test_exact_session_wrong_return(self):
         self.snap["quotes"][0]["change_pct"]=0.50
@@ -101,11 +105,11 @@ class Gate(unittest.TestCase):
         self.snap["quotes"][0]["prior_session"]="2026-12-24"
         self.entry(2)
     def test_future_read(self):
-        self.snap["quotes"][0]["read_at"]="2026-12-30T00:00:00+00:00"
+        self.snap["quotes"][0]["read_at"]="2026-12-31T00:00:00+00:00"
         self.entry(2)
     def test_snapshot_cannot_precede_input_read(self):
-        self.snap["published_at"]="2026-12-29T21:55:00+00:00"
-        self.cal["published_at"]="2026-12-29T21:00:00+00:00"
+        self.snap["published_at"]="2026-12-30T21:55:00+00:00"
+        self.cal["published_at"]="2026-12-30T21:00:00+00:00"
         self.entry(2)
     def test_missing_row(self):
         self.snap["quotes"].pop()
@@ -116,9 +120,67 @@ class Gate(unittest.TestCase):
     def test_unapproved_source(self):
         self.snap["quotes"][0]["source"]="YAHOO"
         self.entry(2)
-    def test_closed_venue_fail_closed(self):
+    def close_venue(self, i):
+        c, q = self.cal["sessions"][i], self.snap["quotes"][i]
+        c.update(status="CLOSED", closure_reason="synthetic exchange holiday",
+                 session="2026-12-29", prior_session="2026-12-28",
+                 close_at="2026-12-29T21:00:00+00:00", prior_close_at="2026-12-28T21:00:00+00:00")
+        q.update(session="2026-12-29", prior_session="2026-12-28",
+                 published_at="2026-12-29T21:30:00+00:00")
+    def test_unverified_closed_venue_fails(self):
         self.cal["sessions"][0]["status"]="CLOSED"
         self.entry(2)
+    def test_unknown_market_fails(self):
+        self.cal["sessions"][0]["status"]="UNKNOWN"
+        self.entry(2)
+    def test_holiday_carry_excluded_from_breadth(self):
+        for i in (7,8,14,15): self.close_venue(i)
+        html=self.entry(0,breadth="7/12")
+        self.assertEqual(html.count(">CLOSED</span>"),4)
+        self.assertIn("ปิดทำการ 4 ตลาด", html)
+        self.assertIn("2026-12-29",html)
+        self.assertIn("ปิดทำการ 2026-12-30; ราคาปิดล่าสุด 2026-12-29",html)
+    def test_all_closed_no_fake_zero_or_breadth(self):
+        for i in range(len(SYMBOLS)): self.close_venue(i)
+        html=self.entry(0,breadth="0/0")
+        self.assertEqual(html.count(">CLOSED</span>"),16)
+        self.assertNotIn("+1.25%",html)
+        self.assertNotIn("-0.75%",html)
+    def test_per_venue_target_not_global_date(self):
+        # Synthetic early cutoff: a different last *completed* active session is
+        # permitted only if the independent calendar explicitly expects it.
+        self.close_venue(7)
+        self.cal["sessions"][7].update(status="OPEN", target_session="2026-12-29")
+        self.entry(0)
+    def test_closed_quote_with_wrong_session_fails(self):
+        self.close_venue(7)
+        self.snap["quotes"][7]["session"]="2026-12-30"
+        self.entry(2)
+    def test_venue_close_date_must_match_local_session(self):
+        self.cal["sessions"][0]["timezone"]="Asia/Tokyo"
+        self.entry(2)
+    def test_claim_contradiction_rejected(self):
+        quotes,_=self.gate()
+        symbol=SYMBOLS[0]
+        with self.assertRaises(DataGap):
+            market_claim(quotes,symbol,quotes[symbol].session,-0.84)
+        with self.assertRaises(DataGap):
+            market_claim(quotes,symbol,"2026-12-29",quotes[symbol].change_pct)
+        with self.assertRaises(DataGap):
+            market_claim(quotes,symbol,quotes[symbol].session,0.13)
+        with self.assertRaises(DataGap):
+            market_claim(quotes,symbol,quotes[symbol].session,1.24)
+        self.assertEqual(market_claim(quotes,symbol,quotes[symbol].session,1.25),quotes[symbol])
+    def test_closed_cannot_be_claimed_as_active_return(self):
+        self.close_venue(7)
+        quotes,_=self.gate()
+        q=quotes[SYMBOLS[7]]
+        with self.assertRaises(DataGap): market_claim(quotes,SYMBOLS[7],q.session,q.change_pct)
+    def test_summary_is_bound_to_rows_not_year_end_or_news_claims(self):
+        html=self.entry(0)
+        self.assertIn("S&amp;P 500 (2026-12-30): +1.25%",html)
+        self.assertNotIn("วันซื้อขายสุดท้ายของปี",html)
+        self.assertNotIn("0.13%", html)
     def test_tampered_calendar(self):
         self.save()
         self.c.write_text(self.c.read_text()+" ")
