@@ -24,10 +24,18 @@ rendering and SMTP, and never contact providers or email recipients.
   clock and exact adjacent sessions, to authorized data sources.
 * Verify source entitlements, point-in-time publication and ingestion, and
   producer authentication; a user-supplied file or a source string is not proof.
-* Add explicit closed-market display and exclude carries from active breadth.
-  Unknown and closed venues intentionally block this shadow until supported.
-* Review stocks, non-equity assets and cited narrative separately. This draft
-  only renders checked equities and labels the output SHADOW ONLY.
+* Manifest schema v2 has per-venue timezone, target session, completed session,
+  prior session and exact local close timestamps. OPEN needs target=session;
+  CLOSED needs a later target and a documented closure reason. A verified carry
+  displays its last close/date and CLOSED, no percentage, and is excluded from
+  active breadth. UNKNOWN and mismatches fail closed. The independent producer
+  must establish that the target and prior date are correct; the gate cannot
+  authenticate a self-asserted calendar.
+* The equity headline and notes are deterministic from the exact validated rows;
+  dated claims must match an OPEN row and its displayed return. A contradictory
+  return or date is rejected. No free-text news or "last trading day" claims
+  are generated. Stocks, non-equity assets and source-backed editorial news
+  still require separate review. This draft labels the output SHADOW ONLY.
 * Confirm matching actual PDF/PNG snapshot identity and no-send replay at
   the intended morning delivery cutoff, then obtain owner approval before
   reconnecting delivery. No live email is tested by this branch.
