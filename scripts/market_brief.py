@@ -43,7 +43,8 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.header import Header
 
-from market_news_daily import fetch_quote, fetch_headlines, ICT
+from market_news_daily import Quote, fetch_quote, fetch_headlines, ICT
+from reviewed_market_gate import reviewed_quotes, market_claim, DataGap
 
 PAGE_WIDTH = 1080  # CSS px — portrait, sized for reading on a phone/tablet
 # Claude Opus 5.5 — cheaper per token than Opus 4.8 ($4/$20 vs $5/$25 per 1M)
@@ -332,6 +333,13 @@ def _chip(idx: Idx, quotes: dict) -> str:
                 f'border-color:rgba(139,149,172,.2)">'
                 f'<div class="cn">{_e(idx.name)}<span class="cc">{idx.cc}</span></div>'
                 f'<div class="cr"><span class="cp flat">ไม่มีข้อมูล</span></div></div>')
+    session = getattr(q, "session", "")
+    if getattr(q, "status", "OPEN") == "CLOSED":
+        return (f'<div class="chip" style="background:rgba(139,149,172,.08);'
+                f'border-color:rgba(139,149,172,.2)">'
+                f'<div class="cn">{_e(idx.name)}<span class="cc">{idx.cc}</span></div>'
+                f'<div class="cr"><span class="cv">{fmt_num(q.close)} · {_e(session)}</span>'
+                f'<span class="cp flat">CLOSED</span></div></div>')
     p = q.change_pct
     cls = "up" if p > 0 else "down" if p < 0 else "flat"
     arrow = "▲" if p > 0 else "▼" if p < 0 else "▪"
@@ -341,7 +349,7 @@ def _chip(idx: Idx, quotes: dict) -> str:
           "rgba(246,70,93,.34)" if p < 0 else "rgba(139,149,172,.25)")
     return (f'<div class="chip" style="background:{tint};border-color:{bd}">'
             f'<div class="cn">{_e(idx.name)}<span class="cc">{idx.cc}</span></div>'
-            f'<div class="cr"><span class="cv">{fmt_num(q.close)}</span>'
+            f'<div class="cr"><span class="cv">{fmt_num(q.close)} · {_e(session)}</span>'
             f'<span class="cp {cls}">{arrow} {p:+.2f}%</span></div></div>')
 
 
@@ -353,13 +361,17 @@ def build_html(quotes: dict, analysis: dict | None) -> str:
 
     # --- lead: headline + tally of markets closing up ---
     live = [q for idx in (i for _, _, its in REGIONS for i in its)
-            if (q := quotes.get(idx.symbol)) is not None]
+            if (q := quotes.get(idx.symbol)) is not None
+            and getattr(q, "status", "OPEN") == "OPEN"]
+    closed = sum(getattr(q, "status", "OPEN") == "CLOSED" for q in quotes.values())
     ups, tot = sum(1 for q in live if q.change_pct > 0), len(live)
     headline = _e(a.get("headline") or "สรุปตลาดหุ้นโลกประจำวัน")
     subhead = _e(a.get("subhead") or "")
     sub_html = f'<div class="sub">{subhead}</div>' if subhead else ""
     tally = (f'<div class="tally"><b>{ups}/{tot}</b>'
-             f'<span>ตลาดหลักปิดบวก</span></div>') if tot else ""
+             f'<span>ตลาดที่ซื้อขายปิดบวก</span></div>') if tot else ""
+    if closed:
+        tally += f'<div class="tally"><span>ปิดทำการ {closed} ตลาด (ไม่นับใน breadth)</span></div>' 
 
     # --- at-a-glance heat strip, grouped by region ---
     strip = ""
@@ -494,6 +506,23 @@ def send_email(png_path: str, pdf_path: str) -> None:
     print(f"Sent brief to {to} successfully.")
 
 
+def reviewed_equity_summary(quotes):
+    """Equity-only deterministic narrative. Do not pass free-text market claims."""
+    note_keys = {"us": "us_notes", "eu": "europe_notes", "asia": "asia_notes", "em": "emerging_notes"}
+    story = {"headline": "สรุปตลาดหุ้นโลกตามวันซื้อขายที่ตรวจสอบ", "subhead":
+             "ตัวเลขเฉพาะตลาดที่ตรวจสอบวันปิดและราคาปิดก่อนหน้าแล้ว ไม่รวมตลาดปิดทำการ"}
+    for _, _, items in REGIONS:
+        for idx in items:
+            q = quotes[idx.symbol]
+            if q.status == "CLOSED":
+                line = f"{idx.name}: ปิดทำการ {q.target_session}; ราคาปิดล่าสุด {q.session}"
+            else:
+                confirmed = market_claim(quotes, idx.symbol, q.session, q.change_pct)
+                line = f"{idx.name} ({confirmed.session}): {confirmed.change_pct:+.2f}%"
+            story.setdefault(note_keys[idx.region], []).append(line)
+    return story
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Daily MARKET BRIEF image")
     parser.add_argument("--dry-run", action="store_true",
@@ -501,25 +530,34 @@ def main() -> int:
     args = parser.parse_args()
 
     symbols = [idx.symbol for _, _, items in REGIONS for idx in items]
-    symbols += [idx.symbol for idx in EXTRAS]
-    symbols += [idx.symbol for idx in STOCKS]
-    quotes = {s: fetch_quote(s) for s in symbols}
-    missing = [s for s, q in quotes.items() if q is None]
-    if missing:
-        print(f"WARNING: no data for {len(missing)} symbol(s): {', '.join(missing)}",
-              file=sys.stderr)
-
-    headlines = fetch_headlines(limit=8)
-    analysis = fetch_analysis(quotes, headlines)
-
-    html_text = build_html(quotes, analysis)
+    # Staged no-send contract; do not publish until the authorized producers
+    # and all presentation paths (including holidays and other assets) are reviewed.
+    try:
+        reviewed, digest = reviewed_quotes(
+            os.environ.get("MARKET_BRIEF_REVIEWED_CALENDAR"),
+            os.environ.get("MARKET_BRIEF_REVIEWED_SNAPSHOT"),
+            symbols,
+            set(filter(None, os.environ.get("MARKET_BRIEF_APPROVED_SOURCES", "").split(","))),
+            os.environ.get("MARKET_BRIEF_AS_OF", ""),
+        )
+        # A stale issuance cannot be reused for today's run.
+        decision_date = datetime.fromisoformat(os.environ["MARKET_BRIEF_AS_OF"]).astimezone(ICT).date()
+        if decision_date != datetime.now(ICT).date():
+            raise DataGap("wrong Bangkok issuance day")
+    except (DataGap, ValueError, KeyError) as exc:
+        print(f"DATA GAP: {exc}; no render or email", file=sys.stderr)
+        return 2
+    quotes = reviewed
+    # Unverified news, non-equity assets and paid-source redistribution remain out of scope.
+    # Narrative uses the exact same immutable rows as the table.
+    html_text = build_html(quotes, reviewed_equity_summary(quotes)).replace(
+        "Yahoo Finance &middot; CNBC &middot; MarketWatch &middot; Reuters",
+        "REVIEWED EQUITIES — SHADOW ONLY · " + digest[:16],
+    )
     render(html_text, OUT_PNG, OUT_PDF)
     print(f"Rendered {OUT_PNG} and {OUT_PDF}")
 
-    if args.dry_run:
-        return 0
-
-    send_email(OUT_PNG, OUT_PDF)
+    print("SHADOW ONLY: email disabled pending live producer and owner review")
     return 0
 
 
