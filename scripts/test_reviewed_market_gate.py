@@ -13,7 +13,8 @@ import sys
 import tempfile
 import types
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from unittest.mock import patch, MagicMock
 
 BASE = Path(__file__).resolve().parent
@@ -44,6 +45,7 @@ class Fixed(datetime):
 
 class Gate(unittest.TestCase):
     def setUp(self):
+        self.asof=ASOF
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.c = Path(self.tmp.name) / "calendar.json"
@@ -64,13 +66,18 @@ class Gate(unittest.TestCase):
         self.q.write_text(json.dumps(self.snap))
     def gate(self):
         self.save()
-        return reviewed_quotes(str(self.c), str(self.q), SYMBOLS, {"FIXTURE_ONLY"}, ASOF)
-    def entry(self, expect, *, manual=True, breadth="9/16"):
+        return reviewed_quotes(str(self.c), str(self.q), SYMBOLS, {"FIXTURE_ONLY"}, self.asof)
+    def entry(self, expect, *, manual=True, breadth="9/16", expected_pct="+1.25%"):
         self.save()
         args=["market_brief.py"] + ([] if manual else ["--dry-run"])
         env={"MARKET_BRIEF_REVIEWED_CALENDAR":str(self.c), "MARKET_BRIEF_REVIEWED_SNAPSHOT":str(self.q),
-             "MARKET_BRIEF_APPROVED_SOURCES":"FIXTURE_ONLY", "MARKET_BRIEF_AS_OF":ASOF}
-        with patch.dict(os.environ, env, clear=True), patch.object(sys,"argv",args), patch.object(staged,"datetime",Fixed), \
+             "MARKET_BRIEF_APPROVED_SOURCES":"FIXTURE_ONLY", "MARKET_BRIEF_AS_OF":self.asof}
+        instant=datetime.fromisoformat(self.asof)
+        class FixedAsOf(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+        with patch.dict(os.environ, env, clear=True), patch.object(sys,"argv",args), patch.object(staged,"datetime",FixedAsOf), \
              patch.object(staged,"render") as render, patch.object(staged,"send_email") as smtp, \
              patch.object(staged,"fetch_headlines") as news, patch.object(staged,"fetch_analysis") as analysis:
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -83,7 +90,7 @@ class Gate(unittest.TestCase):
                     self.assertNotIn("ตลาดที่ซื้อขายปิดบวก",html)
                 else:
                     self.assertIn(f"<b>{breadth}</b>",html)
-                    self.assertIn("+1.25%",html)
+                    self.assertIn(expected_pct,html)
                 self.assertIn("SHADOW ONLY",html)
                 return html
             else:
@@ -181,6 +188,65 @@ class Gate(unittest.TestCase):
         self.assertIn("S&amp;P 500 (2026-12-30): +1.25%",html)
         self.assertNotIn("วันซื้อขายสุดท้ายของปี",html)
         self.assertNotIn("0.13%", html)
+    def year_turn(self, target, cutoff, *, india_only=False):
+        """Dated holiday pattern, synthetic prices and close/receipt clocks.
+        An independently reviewed calendar is always required outside this test.
+        """
+        self.asof=cutoff
+        end=datetime.fromisoformat(cutoff)
+        self.cal.update(as_of=cutoff,published_at=(end-timedelta(minutes=25)).isoformat())
+        self.snap.update(as_of=cutoff,published_at=(end-timedelta(minutes=5)).isoformat())
+        dec31_closed={"^GDAXI","FTSEMIB.MI","^N225","^KS11","^BVSP","^JKSE"}
+        india={"^BSESN","^NSEI"}
+        positives={"000001.SS","^HSI","^BSESN","^NSEI"}
+        zones=["America/New_York"]*3+["Europe/Berlin","Europe/Paris","Europe/Madrid","Europe/Rome",
+                "Asia/Tokyo","Asia/Seoul","Asia/Shanghai","Asia/Hong_Kong","Asia/Taipei",
+                "Asia/Kolkata","Asia/Kolkata","America/Sao_Paulo","Asia/Jakarta"]
+        for i,(c,q) in enumerate(zip(self.cal["sessions"],self.snap["quotes"])):
+            sym=c["symbol"]
+            active=sym in india if india_only else sym not in dec31_closed
+            session=target if active else ("2026-12-30" if sym in dec31_closed else "2026-12-31")
+            prior={"2027-01-01":"2026-12-31","2026-12-31":"2026-12-30",
+                   "2026-12-30":"2026-12-29"}[session]
+            tz=ZoneInfo(zones[i])
+            # Synthetic close at noon venue local, chosen only for ordering tests.
+            close_at=datetime.fromisoformat(session+"T12:00:00").replace(tzinfo=tz)
+            prior_at=datetime.fromisoformat(prior+"T12:00:00").replace(tzinfo=tz)
+            pct=-0.75 if india_only else (1.25 if sym in positives else -0.75)
+            c.update(target_session=target,session=session,prior_session=prior,timezone=zones[i],
+                     status="OPEN" if active else "CLOSED",closure_reason="" if active else "reviewed holiday fixture",
+                     close_at=close_at.isoformat(),prior_close_at=prior_at.isoformat())
+            q.update(session=session,prior_session=prior,prior_close=q["close"]/(1+pct/100),change_pct=pct,
+                     published_at=(close_at+timedelta(minutes=15)).isoformat(),read_at=(end-timedelta(minutes=15)).isoformat())
+
+    def test_dec31_six_closures_not_stale_active_breadth(self):
+        self.year_turn("2026-12-31","2026-12-31T23:02:18+00:00")
+        html=self.entry(0,breadth="4/10")
+        self.assertEqual(html.count(">CLOSED</span>"),6)
+        self.assertIn("ปิดทำการ 6 ตลาด",html)
+
+    def test_dec31_seven_active_stale_rows_are_rejected(self):
+        self.year_turn("2026-12-31","2026-12-31T23:02:18+00:00")
+        stale={"^FCHI","^IBEX","000001.SS","^HSI","^TWII","^BSESN","^NSEI"}
+        for q in self.snap["quotes"]:
+            if q["symbol"] in stale: q["session"]="2026-12-30"
+        self.entry(2)
+
+    def test_jan1_india_open_when_us_hk_closed(self):
+        self.year_turn("2027-01-01","2027-01-01T23:02:00+00:00",india_only=True)
+        html=self.entry(0,breadth="0/2",expected_pct="-0.75%")
+        self.assertEqual(html.count(">CLOSED</span>"),14)
+        self.assertIn("Sensex (2027-01-01): -0.75%",html)
+        self.assertIn("Nifty 50 (2027-01-01): -0.75%",html)
+        self.assertIn("Hang Seng: ปิดทำการ 2027-01-01; ราคาปิดล่าสุด 2026-12-31",html)
+        self.assertIn("S&amp;P 500: ปิดทำการ 2027-01-01; ราคาปิดล่าสุด 2026-12-31",html)
+
+    def test_india_dec31_carry_rejected_if_calendar_expects_jan1(self):
+        self.year_turn("2027-01-01","2027-01-01T23:02:00+00:00",india_only=True)
+        for q in self.snap["quotes"]:
+            if q["symbol"] in {"^BSESN","^NSEI"}: q["session"]="2026-12-31"
+        self.entry(2)
+
     def test_tampered_calendar(self):
         self.save()
         self.c.write_text(self.c.read_text()+" ")
